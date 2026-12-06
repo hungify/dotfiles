@@ -3,39 +3,68 @@ set -euo pipefail
 
 export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 
-# The CLI pipes session JSON on stdin, but during quota reload / OAuth refresh /
-# conversation warm-up it can hold stdin open with no data and no EOF. An
-# unbounded `cat` then blocks until the runner's 5s timeout SIGKILLs the script
-# ("statusline: command failed: signal: killed") and counts a failure, which
-# auto-disables the statusline after 30 in a row. Read with a hard cap, then
-# detach stdin so no child can block on it later.
-read_stdin_bounded() {
-  local secs="$1"
-  if command -v timeout >/dev/null 2>&1; then
-    timeout "$secs" cat 2>/dev/null
-  elif command -v gtimeout >/dev/null 2>&1; then
-    gtimeout "$secs" cat 2>/dev/null
-  else
-    perl -e '
-      my $secs = shift;
-      my $data = "";
-      local $SIG{ALRM} = sub { };
-      alarm $secs;
-      local $/;
-      while (1) {
-        my $buf;
-        my $n = sysread(STDIN, $buf, 65536);
-        last unless defined $n && $n > 0;
-        $data .= $buf;
-      }
-      alarm 0;
-      print $data;
-    ' "$secs" 2>/dev/null
-  fi
-}
+# AGY can leave stdin open (no EOF) during quota reload, OAuth refresh or
+# conversation resume (google-antigravity/antigravity-cli#698); the runner then
+# SIGKILLs us and 30 consecutive kills auto-disable the statusline. So never wait
+# for EOF: stop as soon as one complete JSON object has arrived, and give up
+# after a short hard deadline, keeping whatever bytes did arrive.
+TRACE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/antigravity-statusline"
+TRACE_LOG="$TRACE_DIR/trace.log"
+READ_META="$TRACE_DIR/read-meta.$$"
 
-INPUT="$(read_stdin_bounded 1 || true)"
+# Diagnostics are written only for abnormal runs (stdin never completed, empty
+# input, or a slow script) so the log stays tiny and shows where a kill happens.
+trace() {
+  {
+    mkdir -p "$TRACE_DIR"
+    [[ -f "$TRACE_LOG" && "$(stat -f %z "$TRACE_LOG")" -gt 100000 ]] && : > "$TRACE_LOG"
+    printf '%s pid=%s %s\n' "$(date '+%F %T')" "$$" "$*" >> "$TRACE_LOG"
+  } 2>/dev/null || true
+}
+on_exit() {
+  local rc=$?
+  rm -f "$READ_META" 2>/dev/null || true
+  (( SECONDS >= 1 )) && trace "slow-run seconds=$SECONDS rc=$rc"
+  return 0
+}
+trap on_exit EXIT
+
+mkdir -p "$TRACE_DIR" 2>/dev/null || true
+INPUT="$(perl -MIO::Select -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e '
+  my ($meta) = @ARGV;
+  my $sel = IO::Select->new(\*STDIN);
+  my $t0 = clock_gettime(CLOCK_MONOTONIC);
+  my $deadline = $t0 + 0.4;
+  my ($depth, $started, $in_str, $esc, $bytes, $why) = (0, 0, 0, 0, 0, "deadline");
+  READ: while (1) {
+    my $remaining = $deadline - clock_gettime(CLOCK_MONOTONIC);
+    last if $remaining <= 0;
+    next unless $sel->can_read($remaining);
+    my $n = sysread(STDIN, my $chunk, 65536);
+    if (!defined $n) { $why = "error"; last }
+    if (!$n) { $why = "eof"; last }
+    print $chunk;
+    $bytes += $n;
+    for my $c (split //, $chunk) {
+      if ($in_str) {
+        if ($esc) { $esc = 0 } elsif ($c eq "\\") { $esc = 1 } elsif ($c eq "\"") { $in_str = 0 }
+      } elsif ($c eq "\"") { $in_str = 1 }
+      elsif ($c eq "{") { $depth++; $started = 1 }
+      elsif ($c eq "}") { $depth--; if ($started && $depth <= 0) { $why = "complete"; last READ } }
+    }
+  }
+  if ($why ne "complete" && $why ne "eof") {
+    if (open(my $m, ">", $meta)) {
+      printf $m "reason=%s bytes=%d ms=%d\n", $why, $bytes, (clock_gettime(CLOCK_MONOTONIC) - $t0) * 1000;
+      close $m;
+    }
+  }
+' "$READ_META" 2>/dev/null || true)"
 exec 0</dev/null
+if [[ -s "$READ_META" ]]; then
+  trace "stdin-incomplete $(cat "$READ_META" 2>/dev/null || true)"
+fi
+[[ -z "${INPUT//[[:space:]]/}" ]] && trace "empty-input"
 [[ -z "${INPUT//[[:space:]]/}" ]] && exit 0
 
 # Dark Tokyo Night truecolor palette
@@ -181,7 +210,7 @@ NOW_EPOCH="$(date +%s)"
   (parse_quota(if $is_3p and (.quota["3p-5h"] != null) then .quota["3p-5h"] else .quota["gemini-5h"] end)[]),
   (parse_quota(if $is_3p and (.quota["3p-weekly"] != null) then .quota["3p-weekly"] else .quota["gemini-weekly"] end)[]),
   (if $is_argon then parse_quota(.quota["gemini-argon-wtu-weekly"])[] else "false", "ok", "", "" end)
-' <<< "$INPUT")
+' <<< "$INPUT" 2>/dev/null) || exit 0
 
 # Row 1 assembly
 # PR: "PR #N" stays meta (clickable), "(state)" colored by meaning
