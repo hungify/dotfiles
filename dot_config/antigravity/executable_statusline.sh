@@ -3,7 +3,39 @@ set -euo pipefail
 
 export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 
-INPUT="$(cat)"
+# The CLI pipes session JSON on stdin, but during quota reload / OAuth refresh /
+# conversation warm-up it can hold stdin open with no data and no EOF. An
+# unbounded `cat` then blocks until the runner's 5s timeout SIGKILLs the script
+# ("statusline: command failed: signal: killed") and counts a failure, which
+# auto-disables the statusline after 30 in a row. Read with a hard cap, then
+# detach stdin so no child can block on it later.
+read_stdin_bounded() {
+  local secs="$1"
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "$secs" cat 2>/dev/null
+  elif command -v gtimeout >/dev/null 2>&1; then
+    gtimeout "$secs" cat 2>/dev/null
+  else
+    perl -e '
+      my $secs = shift;
+      my $data = "";
+      local $SIG{ALRM} = sub { };
+      alarm $secs;
+      local $/;
+      while (1) {
+        my $buf;
+        my $n = sysread(STDIN, $buf, 65536);
+        last unless defined $n && $n > 0;
+        $data .= $buf;
+      }
+      alarm 0;
+      print $data;
+    ' "$secs" 2>/dev/null
+  fi
+}
+
+INPUT="$(read_stdin_bounded 1 || true)"
+exec 0</dev/null
 [[ -z "${INPUT//[[:space:]]/}" ]] && exit 0
 
 # Dark Tokyo Night truecolor palette
