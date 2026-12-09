@@ -489,7 +489,7 @@ if [[ "$HAS_WK" == "true" ]]; then
   esac
   WK_RST_STR=""
   [[ -n "$WK_RESET" ]] && WK_RST_STR=" (${WK_RESET})"
-  ROW2_PARTS+=("${C_META}wk: ${C_CUR_WK}${WK_PCT}${WK_RST_STR}${RESET}")
+  ROW2_PARTS+=("${C_META}7d: ${C_CUR_WK}${WK_PCT}${WK_RST_STR}${RESET}")
 fi
 
 join_parts() {

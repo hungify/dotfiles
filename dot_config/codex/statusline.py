@@ -472,7 +472,7 @@ def quota_widgets(account):
             windows_by_duration[window["window_minutes"]] = window
 
     now = time.time()
-    for name, duration in (("5h", 300), ("wk", 10_080)):
+    for name, duration in (("5h", 300), ("7d", 10_080)):
         window = windows_by_duration.get(duration)
         if not window:
             continue
@@ -677,6 +677,9 @@ def install(codex):
         stdout=subprocess.PIPE,
         text=True,
     ) as server:
+        stdin, stdout = server.stdin, server.stdout
+        if stdin is None or stdout is None:
+            raise SystemExit("Could not open Codex app-server pipes")
         timeout = threading.Timer(20, server.kill)
         timeout.start()
 
@@ -686,11 +689,11 @@ def install(codex):
                 message["params"] = params
             if request_id is not None:
                 message["id"] = request_id
-            server.stdin.write(json.dumps(message) + "\n")
-            server.stdin.flush()
+            stdin.write(json.dumps(message) + "\n")
+            stdin.flush()
             if request_id is None:
                 return
-            for line in server.stdout:
+            for line in stdout:
                 reply = json.loads(line)
                 if reply.get("id") == request_id:
                     if error := reply.get("error"):
